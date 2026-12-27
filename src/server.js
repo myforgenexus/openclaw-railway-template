@@ -445,6 +445,14 @@ function isSameOrigin(req) {
   }
 }
 
+// Apps that may open a gateway WebSocket without the UI password, listed by
+// Origin. They get no token from the proxy, so the gateway still demands the
+// token and device approval from them.
+const EXTERNAL_APP_ORIGINS = (process.env.EXTERNAL_APP_ORIGINS || "")
+  .split(",")
+  .map((o) => o.trim().replace(/\/+$/, ""))
+  .filter(Boolean);
+
 const app = express();
 app.disable("x-powered-by");
 app.use(express.json({ limit: "1mb" }));
@@ -1241,7 +1249,12 @@ proxy.on("proxyReq", (proxyReq, req, res) => {
 
 proxy.on("proxyReqWs", (proxyReq, req, socket, options, head) => {
   rebuildForwardedHeaders(proxyReq, req);
-  proxyReq.setHeader("Authorization", `Bearer ${OPENCLAW_GATEWAY_TOKEN}`);
+  if (req.externalApp) {
+    proxyReq.removeHeader("Authorization");
+    proxyReq.removeHeader("Cookie");
+  } else {
+    proxyReq.setHeader("Authorization", `Bearer ${OPENCLAW_GATEWAY_TOKEN}`);
+  }
   proxyReq.setHeader("Origin", PROXY_ORIGIN);
 });
 
@@ -1336,7 +1349,9 @@ server.on("upgrade", async (req, socket, head) => {
     socket.destroy();
     return;
   }
-  if (!hasUiAccess(req) || !isSameOrigin(req)) {
+  const signedIn = hasUiAccess(req) && isSameOrigin(req);
+  req.externalApp = !signedIn && EXTERNAL_APP_ORIGINS.includes(req.headers.origin);
+  if (!signedIn && !req.externalApp) {
     socket.write("HTTP/1.1 401 Unauthorized\r\n\r\n");
     socket.destroy();
     return;
