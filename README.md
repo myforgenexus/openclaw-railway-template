@@ -37,7 +37,7 @@ This template exposes your OpenClaw gateway to the public internet.
 
 ### Required
 
-- `SETUP_PASSWORD`: password for `/setup`
+- `SETUP_PASSWORD`: password for `/setup` and the Control UI (any username)
 
 ### Recommended
 

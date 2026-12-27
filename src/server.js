@@ -148,6 +148,17 @@ function isConfigured() {
   }
 }
 
+// Also set at onboarding, but instances configured earlier may be missing it.
+async function syncTrustedProxies() {
+  const result = await runCmd(
+    OPENCLAW_NODE,
+    clawArgs(["config", "set", "--json", "gateway.trustedProxies", '["127.0.0.1"]']),
+  );
+  if (result.code !== 0) {
+    log.warn("gateway", `failed to set trustedProxies (exit=${result.code})`);
+  }
+}
+
 async function syncAllowedOrigins() {
   const publicDomain = process.env.RAILWAY_PUBLIC_DOMAIN;
   if (!publicDomain) return;
@@ -275,6 +286,7 @@ async function ensureGatewayRunning() {
   if (gatewayProc) return { ok: true };
   if (!gatewayStarting) {
     gatewayStarting = (async () => {
+      await syncTrustedProxies();
       await syncAllowedOrigins();
       await startGateway();
       const ready = await waitForGatewayReady({ timeoutMs: 60_000 });
@@ -367,6 +379,70 @@ function requireSetupAuth(req, res, next) {
     return res.status(401).send("Invalid password");
   }
   return next();
+}
+
+// Visitor address as reported by Railway's edge.
+function clientIp(req) {
+  return req.headers["x-real-ip"] || req.socket?.remoteAddress || "unknown";
+}
+
+// The proxy adds the gateway token to what it forwards, so the Control UI needs
+// SETUP_PASSWORD. The cookie covers WebSocket upgrades, where not every browser
+// resends Basic auth.
+const UI_COOKIE = "openclaw_ui";
+const UI_SESSION = SETUP_PASSWORD
+  ? crypto.createHmac("sha256", SETUP_PASSWORD).update(UI_COOKIE).digest("hex")
+  : null;
+
+function hasUiAccess(req) {
+  if (!UI_SESSION) return false;
+  const cookies = (req.headers.cookie || "").split(";").map((c) => c.trim());
+  return cookies.includes(`${UI_COOKIE}=${UI_SESSION}`) || verifyTuiAuth(req);
+}
+
+const uiAuthFailures = new Map();
+
+function requireUiAccess(req, res) {
+  if (!SETUP_PASSWORD) {
+    res.status(500).type("text/plain").send("SETUP_PASSWORD is not set. Set it in Railway Variables.");
+    return false;
+  }
+  if (hasUiAccess(req)) {
+    res.cookie(UI_COOKIE, UI_SESSION, {
+      httpOnly: true,
+      sameSite: "lax",
+      secure: req.headers["x-forwarded-proto"] === "https",
+      maxAge: 30 * 24 * 60 * 60 * 1000,
+    });
+    return true;
+  }
+  // Count only wrong passwords, so normal UI traffic is never throttled.
+  if (req.headers.authorization?.startsWith("Basic ")) {
+    const ip = clientIp(req);
+    const now = Date.now();
+    let entry = uiAuthFailures.get(ip);
+    if (!entry || now - entry.start > 60_000) entry = { start: now, count: 0 };
+    entry.count++;
+    uiAuthFailures.set(ip, entry);
+    if (entry.count > 20) {
+      res.status(429).type("text/plain").send("Too many requests. Try again later.");
+      return false;
+    }
+  }
+  res.set("WWW-Authenticate", 'Basic realm="OpenClaw Setup"');
+  res.status(401).send("Auth required");
+  return false;
+}
+
+// A browser WebSocket from another site must not ride on a saved login.
+function isSameOrigin(req) {
+  const { origin, host } = req.headers;
+  if (!origin) return true;
+  try {
+    return new URL(origin).host === host;
+  } catch {
+    return false;
+  }
 }
 
 const app = express();
@@ -860,14 +936,17 @@ app.get("/setup/api/devices", requireSetupAuth, async (_req, res) => {
 
 app.post("/setup/api/devices/approve", requireSetupAuth, async (req, res) => {
   const { requestId } = req.body || {};
-  const args = ["devices", "approve"];
-  if (requestId) {
-    args.push(String(requestId));
-  } else {
-    args.push("--latest");
+  const approve = (target) =>
+    runCmd(
+      OPENCLAW_NODE,
+      clawArgs(["devices", "approve", target, "--token", OPENCLAW_GATEWAY_TOKEN]),
+    );
+  let result = await approve(requestId ? String(requestId) : "--latest");
+  if (!requestId) {
+    // --latest only previews the request; approving takes its exact id.
+    const latest = result.output.match(/Selected pending device request (\S+)/)?.[1];
+    if (latest) result = await approve(latest);
   }
-  args.push("--token", OPENCLAW_GATEWAY_TOKEN);
-  const result = await runCmd(OPENCLAW_NODE, clawArgs(args));
   return res
     .status(result.code === 0 ? 200 : 500)
     .json({ ok: result.code === 0, output: result.output });
@@ -1115,7 +1194,6 @@ function createTuiWebSocketServer(httpServer) {
 const proxy = httpProxy.createProxyServer({
   target: GATEWAY_TARGET,
   ws: true,
-  xfwd: true,
   changeOrigin: true,
   proxyTimeout: 120_000,
   timeout: 120_000,
@@ -1141,7 +1219,20 @@ const PROXY_ORIGIN = process.env.RAILWAY_PUBLIC_DOMAIN
   ? `https://${process.env.RAILWAY_PUBLIC_DOMAIN}`
   : GATEWAY_TARGET;
 
+// OpenClaw rejects proxied requests unless it can attribute them to one client,
+// so replace whatever forwarding headers arrived with our own.
+function rebuildForwardedHeaders(proxyReq, req) {
+  for (const name of proxyReq.getHeaderNames()) {
+    if (name === "forwarded" || name === "x-real-ip" || name.startsWith("x-forwarded-")) {
+      proxyReq.removeHeader(name);
+    }
+  }
+  proxyReq.setHeader("X-Forwarded-For", clientIp(req));
+  proxyReq.setHeader("X-Forwarded-Proto", req.headers["x-forwarded-proto"] || "http");
+}
+
 proxy.on("proxyReq", (proxyReq, req, res) => {
+  rebuildForwardedHeaders(proxyReq, req);
   if (!req.url?.startsWith("/hooks/")) {
     proxyReq.setHeader("Authorization", `Bearer ${OPENCLAW_GATEWAY_TOKEN}`);
   }
@@ -1149,6 +1240,7 @@ proxy.on("proxyReq", (proxyReq, req, res) => {
 });
 
 proxy.on("proxyReqWs", (proxyReq, req, socket, options, head) => {
+  rebuildForwardedHeaders(proxyReq, req);
   proxyReq.setHeader("Authorization", `Bearer ${OPENCLAW_GATEWAY_TOKEN}`);
   proxyReq.setHeader("Origin", PROXY_ORIGIN);
 });
@@ -1157,6 +1249,9 @@ app.use(async (req, res) => {
   if (!isConfigured() && !req.path.startsWith("/setup")) {
     return res.redirect("/setup");
   }
+
+  // Hooks carry their own token, checked by the gateway.
+  if (!req.path.startsWith("/hooks/") && !requireUiAccess(req, res)) return;
 
   if (isConfigured()) {
     if (!isGatewayReady()) {
@@ -1176,8 +1271,9 @@ app.use(async (req, res) => {
     }
   }
 
-  if (req.path === "/openclaw" && !req.query.token) {
-    return res.redirect(`/openclaw?token=${OPENCLAW_GATEWAY_TOKEN}`);
+  // The Control UI lives at "/"; OpenClaw shows "Page not found" on /openclaw.
+  if (req.path === "/openclaw") {
+    return res.redirect(`/?token=${OPENCLAW_GATEWAY_TOKEN}`);
   }
 
   return proxy.web(req, res, { target: GATEWAY_TARGET });
@@ -1237,6 +1333,11 @@ server.on("upgrade", async (req, socket, head) => {
   }
 
   if (!isConfigured()) {
+    socket.destroy();
+    return;
+  }
+  if (!hasUiAccess(req) || !isSameOrigin(req)) {
+    socket.write("HTTP/1.1 401 Unauthorized\r\n\r\n");
     socket.destroy();
     return;
   }
