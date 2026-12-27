@@ -181,6 +181,33 @@ async function syncAllowedOrigins() {
   }
 }
 
+// Plugins that are too heavy for a 1 GB instance. Set OPENCLAW_DISABLED_PLUGINS
+// to a different comma-separated list (or to nothing) to change it.
+const DISABLED_PLUGINS = (
+  process.env.OPENCLAW_DISABLED_PLUGINS ?? "browser,deep-research,talk-voice"
+)
+  .split(",")
+  .map((id) => id.trim())
+  .filter(Boolean);
+
+async function syncDisabledPlugins() {
+  if (DISABLED_PLUGINS.length === 0) return;
+
+  const ops = DISABLED_PLUGINS.map((id) => ({
+    path: `plugins.entries.${id}.enabled`,
+    value: false,
+  }));
+  const result = await runCmd(
+    OPENCLAW_NODE,
+    clawArgs(["config", "set", "--batch-json", JSON.stringify(ops)]),
+  );
+  if (result.code === 0) {
+    log.info("gateway", `disabled plugins: ${DISABLED_PLUGINS.join(", ")}`);
+  } else {
+    log.warn("gateway", `failed to disable plugins (exit=${result.code})`);
+  }
+}
+
 let gatewayProc = null;
 let gatewayStarting = null;
 let shuttingDown = false;
@@ -288,6 +315,7 @@ async function ensureGatewayRunning() {
     gatewayStarting = (async () => {
       await syncTrustedProxies();
       await syncAllowedOrigins();
+      await syncDisabledPlugins();
       await startGateway();
       const ready = await waitForGatewayReady({ timeoutMs: 60_000 });
       if (!ready) {
