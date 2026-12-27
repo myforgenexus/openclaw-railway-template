@@ -44,6 +44,7 @@ This template exposes your OpenClaw gateway to the public internet.
 - `OPENCLAW_STATE_DIR=/data/.openclaw`
 - `OPENCLAW_WORKSPACE_DIR=/data/workspace`
 - `OPENCLAW_GATEWAY_TOKEN` (stable token across redeploys)
+- `EXTERNAL_APP_ORIGINS`: comma-separated origins (e.g. `https://app.example.com`) that may connect by WebSocket with the gateway token and device approval, without the UI password
 
 ### Optional
 
